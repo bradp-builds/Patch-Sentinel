@@ -43,7 +43,7 @@ class HttpAndCliTests(unittest.TestCase):
                 app.fetch_url("https://example.com")
             request.return_value.__enter__.return_value.read.assert_called_once_with(5)
 
-    def test_discord_rate_limit_stops_delivery(self):
+    def test_discord_rate_limit_without_timing(self):
         error = urllib.error.HTTPError(WEBHOOK, 429, "rate limited", {}, None)
         with patch.object(app.urllib.request, "urlopen", side_effect=error):
             result = app.send_notification(
@@ -52,7 +52,8 @@ class HttpAndCliTests(unittest.TestCase):
                 "Linux",
             )
         self.assertFalse(result.success)
-        self.assertTrue(result.stop_batch)
+        self.assertFalse(result.stop_batch)
+        self.assertTrue(result.rate_limited)
 
     def test_payload_fields_are_bounded(self):
         cve = replace(app.parse_cve(CVE, record()), description="x" * 5000)

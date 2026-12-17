@@ -45,7 +45,9 @@ class RateLimitTests(unittest.TestCase):
         with (
             patch.object(app, "fetch_url", side_effect=fetch),
             patch.object(
-                app, "send_notification", return_value=app.DeliveryResult(False, True, 3600)
+                app,
+                "send_notification",
+                return_value=app.DeliveryResult(False, retry_after=3600, rate_limited=True),
             ),
         ):
             app.run_pipeline(CONFIG, self.db, now=NOW)
@@ -58,9 +60,11 @@ class RateLimitTests(unittest.TestCase):
 
     def test_short_429_waits_and_retries_without_losing_alert(self):
         self.db.queue(CVE, record(), NOW)
-        summary, send = self.deliver([app.DeliveryResult(False, True, 2), app.DeliveryResult(True)])
+        summary, send = self.deliver(
+            [app.DeliveryResult(False, retry_after=2, rate_limited=True), app.DeliveryResult(True)]
+        )
         self.assertEqual(send.call_count, 2)
-        self.assertAlmostEqual(sum(self.sleeps), 2.05)
+        self.assertAlmostEqual(sum(self.sleeps), 3)
         self.assertEqual(summary.sent, 1)
         self.assertEqual(summary.exit_code, 0)
         self.assertTrue(self.db.has_notified(CVE))
@@ -77,7 +81,9 @@ class RateLimitTests(unittest.TestCase):
 
     def test_long_cooldown_is_persisted_and_next_run_does_not_send_early(self):
         self.db.queue(CVE, record(), NOW)
-        summary, send = self.deliver([app.DeliveryResult(False, True, 3600)])
+        summary, send = self.deliver(
+            [app.DeliveryResult(False, retry_after=3600, rate_limited=True)]
+        )
         send.assert_called_once()
         self.assertEqual(self.sleeps, [])
         self.assertEqual(summary.pending, 1)
@@ -91,14 +97,130 @@ class RateLimitTests(unittest.TestCase):
 
     def test_repeated_429_retries_are_bounded(self):
         self.db.queue(CVE, record(), NOW)
-        summary, send = self.deliver([app.DeliveryResult(False, True, 0)] * 4)
+        summary, send = self.deliver(
+            [app.DeliveryResult(False, retry_after=0, rate_limited=True)] * 4
+        )
         self.assertEqual(send.call_count, 4)
         self.assertEqual(summary.pending, 1)
-        self.assertEqual(summary.errors, 1)
+        self.assertEqual(summary.errors, 0)
+        self.assertEqual(summary.exit_code, 0)
+        self.assertEqual(summary.rate_limits, 4)
+        self.assertEqual(self.sleeps, [3, 6, 12])
+
+    def test_pacing_recalculates_across_windows_and_finishes_without_delay(self):
+        for i in range(7):
+            key = f"CVE-2025-{1000 + i}"
+            self.db.queue(key, record(cve_id=key), NOW)
+        config = replace(CONFIG, test_mode=False, webhook_url=WEBHOOK)
+        windows = [(2, 1.5), (1, 0.7), (3, 1.2), (2, 0.75), (2, 0.4), (1, 0.2), (0, 0.1)]
+        with patch.object(app.urllib.request, "urlopen") as request:
+            headers = request.return_value.__enter__.return_value
+
+            def respond(*args, **kwargs):
+                count, reset = windows[request.call_count - 1]
+                headers.headers = {
+                    "X-RateLimit-Remaining": str(count),
+                    "X-RateLimit-Reset-After": str(reset),
+                }
+                return request.return_value
+
+            request.side_effect = respond
+            summary = app.RunSummary()
+            app.deliver_pending(config, self.db, NOW, summary)
+        self.assertEqual(summary.sent, 7)
+        self.assertEqual(self.sleeps, [0.8, 0.75, 0.45, 0.425])
+        self.assertEqual(
+            self.db.delivery_not_before(), NOW + timedelta(seconds=self.elapsed + 0.15)
+        )
+
+    def test_invalid_headers_use_fallback(self):
+        config = replace(CONFIG, test_mode=False, webhook_url=WEBHOOK)
+        for count, reset in [("-1", "1"), ("1.5", "2"), ("3", "nan"), ("0", "bad"), (None, "2")]:
+            with (
+                self.subTest(count=count, reset=reset),
+                patch.object(app.urllib.request, "urlopen") as request,
+            ):
+                request.return_value.__enter__.return_value.headers = {
+                    "X-RateLimit-Remaining": count,
+                    "X-RateLimit-Reset-After": reset,
+                }
+                result = app.send_notification(config, app.parse_cve(CVE, record()), "Linux")
+                self.assertEqual(result.pacing_delay(5, 0.5), 0.5)
+
+    def test_proactive_delay_respects_budget(self):
+        for key in (CVE, OTHER_CVE, "CVE-2025-9999"):
+            self.db.queue(key, record(cve_id=key), NOW)
+        summary, send = self.deliver([app.DeliveryResult(True, remaining=1, reset_after=500)])
+        send.assert_called_once()
+        self.assertEqual((summary.pending, summary.exit_code), (2, 0))
+        self.assertEqual(self.sleeps, [])
+
+    def test_batch_pacing(self):
+        for i in range(6):
+            key = f"CVE-2025-{1000 + i}"
+            self.db.queue(key, record(cve_id=key), NOW)
+        ok = app.DeliveryResult(True)
+        limit = app.DeliveryResult(False, rate_limited=True)
+        with patch.object(
+            app,
+            "send_notification",
+            side_effect=[
+                ok,
+                ok,
+                ok,
+                limit,
+                app.DeliveryResult(True, remaining=5, reset_after=1),
+                limit,
+                ok,
+                ok,
+            ],
+        ):
+            summary = app.RunSummary()
+            app.deliver_pending(
+                replace(CONFIG, test_mode=False, webhook_url=WEBHOOK), self.db, NOW, summary
+            )
+        self.assertEqual(self.sleeps, [0.5, 3, 1, 6, 2])
+        self.assertEqual(summary.sent, 6)
+
+    def test_backlog_survives_reopen_and_recovers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite"
+            with app.Database(path, now=NOW) as db:
+                for key in (CVE, OTHER_CVE):
+                    db.queue(key, record(cve_id=key), NOW)
+                db.defer_delivery(NOW + timedelta(hours=4))
+            for hour, code in enumerate([0, 0, 1, 1, 0]):
+                with (
+                    app.Database(path, now=NOW) as db,
+                    patch.object(
+                        app,
+                        "send_notification",
+                        side_effect=[
+                            app.DeliveryResult(True),
+                            app.DeliveryResult(False, rate_limited=True, retry_after=600),
+                        ],
+                    ) as send,
+                ):
+                    summary = app.RunSummary()
+                    app.deliver_pending(CONFIG, db, NOW + timedelta(hours=hour), summary)
+                    self.assertEqual(summary.exit_code, code)
+                    self.assertEqual(send.call_count, 2 if hour == 4 else 0)
+            with (
+                app.Database(path, now=NOW) as db,
+                patch.object(
+                    app, "send_notification", return_value=app.DeliveryResult(True)
+                ) as send,
+            ):
+                summary = app.RunSummary()
+                app.deliver_pending(CONFIG, db, NOW + timedelta(hours=5), summary)
+                send.assert_called_once()
+                self.assertEqual((summary.pending, summary.stalled_runs), (0, 0))
 
     def test_delivery_budget_preserves_remainder_and_caps_each_sleep(self):
         self.db.queue(CVE, record(), NOW)
-        summary, send = self.deliver([app.DeliveryResult(False, True, 150)] * 2)
+        summary, send = self.deliver(
+            [app.DeliveryResult(False, retry_after=150, rate_limited=True)] * 2
+        )
         self.assertEqual(send.call_count, 2)
         self.assertLess(sum(self.sleeps), app.DELIVERY_BUDGET_SECONDS)
         self.assertTrue(all(delay <= 60 for delay in self.sleeps))
@@ -152,7 +274,8 @@ class RateLimitTests(unittest.TestCase):
             ):
                 result = app.send_notification(config, app.parse_cve(CVE, record()), "Linux")
             self.assertFalse(result.success)
-            self.assertTrue(result.stop_batch)
+            self.assertFalse(result.stop_batch)
+            self.assertTrue(result.rate_limited)
             self.assertEqual(result.retry_after, expected)
             self.assertTrue(error.closed)
 

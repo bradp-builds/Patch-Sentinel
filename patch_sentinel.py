@@ -33,7 +33,11 @@ LOOKBACK = timedelta(hours=24)
 RETENTION = timedelta(hours=48)
 DELIVERY_TTL = timedelta(hours=24)
 DELIVERY_BUDGET_SECONDS = 300
-MAX_RATE_LIMIT_RETRIES = 3
+INITIAL_BURST = 3
+BASE_INTERVAL = 0.5
+RESET_MARGIN = 0.05
+RATE_LIMIT_WAITS = (3, 6, 12)
+BACKLOG_THRESHOLD = 3
 HTTP_TIMEOUT_SECONDS = 30
 MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
 MAX_RECORD_BYTES = 4 * 1024 * 1024
@@ -357,7 +361,7 @@ class Database:
             raise
 
     def _init_db(self, now: datetime) -> None:
-        if self._conn.execute("PRAGMA user_version").fetchone()[0] > 2:
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] > 3:
             raise sqlite3.DatabaseError("database was created by a newer Patch Sentinel version")
         with self._conn:
             # Explicit BEGIN also covers DDL in the migration transaction.
@@ -431,7 +435,27 @@ class Database:
                 )
                 """
             )
-            self._conn.execute("PRAGMA user_version = 2")
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS delivery_backlog (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    pending INTEGER NOT NULL,
+                    stalled_runs INTEGER NOT NULL
+                )
+            """)
+            self._conn.execute("PRAGMA user_version = 3")
+
+    def record_backlog(self, pending: int) -> int:
+        with self._conn:
+            previous = self._conn.execute(
+                "SELECT pending, stalled_runs FROM delivery_backlog WHERE id = 1"
+            ).fetchone()
+            runs = 0
+            if pending and (not previous or pending >= previous[0]):
+                runs = int(previous[1]) + 1 if previous else 1
+            self._conn.execute(
+                "INSERT OR REPLACE INTO delivery_backlog VALUES (1, ?, ?)", (pending, runs)
+            )
+        return runs
 
     def processed_releases(self) -> set[str]:
         return {row[0] for row in self._conn.execute("SELECT release_id FROM processed_diffs")}
@@ -557,6 +581,26 @@ class DeliveryResult:
     success: bool
     stop_batch: bool = False
     retry_after: float | None = None
+    rate_limited: bool = False
+    remaining: int | None = None
+    reset_after: float | None = None
+
+    def pacing_delay(self, queued: int, fallback: float) -> float:
+        """Spread a large batch across the window, reserving the last slot until reset."""
+        if self.remaining is None or self.reset_after is None:
+            return fallback
+        if self.remaining == 0:
+            return self.reset_after + RESET_MARGIN
+        if queued <= self.remaining:
+            return 0.0
+        return self.reset_after / self.remaining + RESET_MARGIN
+
+
+def delivery_deadline(now: datetime, seconds: float) -> datetime:
+    try:
+        return now + timedelta(seconds=seconds)
+    except OverflowError:
+        return datetime.max.replace(tzinfo=UTC)
 
 
 def delay_seconds(value: object) -> float | None:
@@ -598,9 +642,11 @@ def send_notification(config: Config, cve: Cve, product: str) -> DeliveryResult:
     )
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            delay = None
-            if response.headers.get("X-RateLimit-Remaining") == "0":
-                delay = delay_seconds(response.headers.get("X-RateLimit-Reset-After"))
+            raw = response.headers.get("X-RateLimit-Remaining")
+            remaining = (
+                int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,18}", raw) else None
+            )
+            reset = delay_seconds(response.headers.get("X-RateLimit-Reset-After"))
     except urllib.error.HTTPError as exc:
         delay = None
         try:
@@ -618,13 +664,17 @@ def send_notification(config: Config, cve: Cve, product: str) -> DeliveryResult:
                         pass
         finally:
             exc.close()
+        if exc.code == 429:
+            return DeliveryResult(False, retry_after=delay, rate_limited=True)
         logger.warning("Delivery failed | %s | HTTP %s", cve.cve_id, exc.code)
-        return DeliveryResult(False, exc.code in {401, 403, 404, 429} or exc.code >= 500, delay)
+        return DeliveryResult(False, exc.code in {401, 403, 404} or exc.code >= 500)
     except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
         logger.error("Delivery failed | %s | %s", cve.cve_id, exc)
         return DeliveryResult(False, True)
     logger.info("ALERT SENT | %s | %s | %s", cve.cve_id, product, cve.severity)
-    return DeliveryResult(True, retry_after=delay)
+    return DeliveryResult(
+        True, retry_after=reset if remaining == 0 else None, remaining=remaining, reset_after=reset
+    )
 
 
 @dataclass
@@ -635,13 +685,15 @@ class RunSummary:
     invalid_records: int = 0
     rejected: int = 0
     sent: int = 0
+    rate_limits: int = 0
     pending: int = 0
+    stalled_runs: int = 0
     expired: int = 0
     errors: int = 0
 
     @property
     def exit_code(self) -> int:
-        return 1 if self.errors or self.pending or self.expired else 0
+        return 1 if self.errors or self.stalled_runs >= BACKLOG_THRESHOLD or self.expired else 0
 
 
 def process_zip_data(
@@ -677,13 +729,17 @@ def process_zip_data(
 
 
 def wait_for_cooldown(
-    db: Database, current_time: Callable[[], datetime], started: float, expires: datetime
+    db: Database,
+    current_time: Callable[[], datetime],
+    started: float,
+    expires: datetime,
+    next_send: datetime,
 ) -> bool:
     """Wait only if the cooldown fits both the delivery budget and alert lifetime."""
     while True:
         current = current_time()
         not_before = db.delivery_not_before()
-        wait = max(0.0, (not_before - current).total_seconds()) if not_before else 0.0
+        wait = max(0.0, (max(next_send, not_before or current) - current).total_seconds())
         remaining = DELIVERY_BUDGET_SECONDS - (time.monotonic() - started)
         if wait >= (expires - current).total_seconds() or wait + HTTP_TIMEOUT_SECONDS > remaining:
             return False
@@ -728,9 +784,9 @@ def deliver_pending(config: Config, db: Database, now: datetime, summary: RunSum
             continue
         eligible.append((cve, product, expires))
 
+    next_send = now
     stop_batch = False
-    for cve, product, expires in eligible:
-        retries = 0
+    for index, (cve, product, expires) in enumerate(eligible):
         while True:
             current = current_time()
             if current >= expires:
@@ -738,31 +794,56 @@ def deliver_pending(config: Config, db: Database, now: datetime, summary: RunSum
                 logger.warning("Delivery expired | %s", cve.cve_id)
                 db.remove_pending(cve.cve_id)
                 break
-            if not wait_for_cooldown(db, current_time, started, expires):
+            if not wait_for_cooldown(db, current_time, started, expires, next_send):
                 if current_time() >= expires:
                     continue  # Let the expiry branch above record and remove the alert.
                 break
             result = send_notification(config, cve, product)
             if result.retry_after is not None:
-                # A small margin avoids retrying exactly on the server's reset boundary.
-                try:
-                    until = current_time() + timedelta(seconds=result.retry_after + 0.05)
-                except OverflowError:
-                    until = datetime.max.replace(tzinfo=UTC)
-                db.defer_delivery(until)
+                db.defer_delivery(
+                    delivery_deadline(current_time(), result.retry_after + RESET_MARGIN)
+                )
+            if result.rate_limited:
+                summary.rate_limits += 1
+                if summary.rate_limits > len(RATE_LIMIT_WAITS):
+                    logger.warning("Discord rate limit retry limit reached, deferring batch")
+                    stop_batch = True
+                    break
+                wait = RATE_LIMIT_WAITS[summary.rate_limits - 1]
+                next_send = current_time() + timedelta(seconds=wait)
+                logger.warning(
+                    "Discord 429 | retry=%d minimum_wait=%ds interval=%.2fs",
+                    summary.rate_limits,
+                    wait,
+                    BASE_INTERVAL * 2**summary.rate_limits,
+                )
+                continue
             if result.success:
                 db.record_delivery(cve.cve_id, current_time())
                 summary.sent += 1
+                fallback = (
+                    BASE_INTERVAL if summary.sent >= INITIAL_BURST and not config.test_mode else 0.0
+                )
+                interval = result.pacing_delay(len(eligible) - index - 1, fallback)
+                if summary.rate_limits:
+                    interval = max(interval, BASE_INTERVAL * 2**summary.rate_limits)
+                logger.debug(
+                    "Discord pacing | remaining=%s reset_after=%s interval=%.3fs",
+                    result.remaining,
+                    result.reset_after,
+                    interval,
+                )
+                next_send = delivery_deadline(current_time(), interval)
                 break
-            if result.retry_after is not None and retries < MAX_RATE_LIMIT_RETRIES:
-                retries += 1
-                continue
             summary.errors += 1
             stop_batch = result.stop_batch
             break
         if stop_batch:
             break
     summary.pending = len(db.pending())
+    summary.stalled_runs = db.record_backlog(summary.pending)
+    if summary.stalled_runs >= BACKLOG_THRESHOLD:
+        logger.error("Discord backlog stalled for %d runs", summary.stalled_runs)
 
 
 def release_slots(now: datetime) -> Iterator[tuple[datetime, str]]:
@@ -822,14 +903,16 @@ def run_pipeline(config: Config, db: Database, *, now: datetime | None = None) -
     deliver_pending(config, db, delivery_now, summary)
     logger.info(
         "Run complete | downloaded=%d missing=%d retired=%d rejected=%d invalid=%d "
-        "sent=%d pending=%d expired=%d errors=%d",
+        "sent=%d discord_429s=%d pending=%d stalled_runs=%d expired=%d errors=%d",
         summary.downloaded,
         summary.missing,
         summary.retired,
         summary.rejected,
         summary.invalid_records,
         summary.sent,
+        summary.rate_limits,
         summary.pending,
+        summary.stalled_runs,
         summary.expired,
         summary.errors,
     )

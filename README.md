@@ -74,7 +74,7 @@ Each execution fixes a UTC discovery window at startup. Delivery timing advances
 3. Parse CVEs and consider only publication timestamps in that same inclusive 24-hour interval. Missing, invalid and future timestamps do not qualify. Timestamps without an offset are interpreted as UTC. Record IDs must match their archive filenames.
 4. Match product names using case-insensitive glob patterns. Only when product names are absent, fall back to description text, removing `*` and `?` from the pattern. Prefer an English description. Use the issuing authority's first valid CVSS base score in version order 4.0, 3.1, 3.0, then 2.0. If the authority provides no valid score, check CISA enrichment in the same order.
 5. Apply the optional minimum CVSS score; missing scores do not qualify when a threshold is configured. Queue matches in SQLite before completing their release. Each alert gets 24 hours from its first enqueue time to be delivered. Later eligible versions can update its content without extending that deadline.
-6. Deliver queued alerts with a five-minute delivery budget, reserving time for the next HTTP request. When a successful response exhausts the Discord bucket, pace the next request using `X-RateLimit-Reset-After`. On HTTP 429, use `Retry-After` or the JSON `retry_after` value and allow up to three retries per alert per run. Waits happen in chunks of at most 60 seconds. Longer cooldowns or an exhausted budget leave the remaining work queued; cooldowns are saved in SQLite and respected on subsequent runs. Unknown retry timing, authentication failures, connection failures and server errors stop the batch.
+6. Deliver queued alerts within five minutes, reserving time for the next HTTP request. After each successful send, compare the remaining queue with Discord’s `X-RateLimit-Remaining`. If the queue fits, continue immediately. Otherwise, wait `X-RateLimit-Reset-After / X-RateLimit-Remaining` seconds plus 50 ms. At zero capacity, wait the full reset time plus 50 ms. With missing or invalid headers, send the first three without added delay, then wait 0.5 seconds between alerts. After a 429, the increased interval remains a minimum for the rest of the run. Debug logs show capacity, reset time and pacing. The run summary counts Discord 429s. The first three Discord HTTP 429 responses across the batch trigger minimum retry waits of 3, 6 and 12 seconds for the same alert, even without valid server timing. Each raises the subsequent send interval to 1, 2 and 4 seconds respectively. A fourth 429 defers the remaining queue. Local pacing resets each run. Longer Discord cooldowns from `Retry-After`, JSON `retry_after` or an exhausted bucket's `X-RateLimit-Reset-After` take precedence and persist in SQLite. Waits use chunks of up to 60 seconds. Work that cannot fit the budget remains queued.
 7. Record successful delivery and remove its pending entry in a single transaction. Suppress already delivered CVEs. Pending alerts expire at their delivery deadline or are removed when they no longer match product/score configuration. Once queued, publication age does not prevent delivery.
 
 Malformed individual JSON/CVE records are logged and skipped, and make that run report an error. Their readable release is completed so an unchanged invalid record does not cause endless downloads. Malformed updates do not overwrite valid pending alerts. Unreadable archives remain retryable. Invalid pending records are reported and removed so one bad entry cannot block the queue.
@@ -87,6 +87,8 @@ Test mode uses an in-memory database and does not change production state. It ma
 
 ## Configuration and exit status
 
+SQLite tracks the queue size at the end of each run. The first nonempty backlog counts as one stalled run. A flat or growing nonempty queue increments the count. A shrinking or empty queue resets it to zero. At three stalled runs and above, Patch Sentinel exits with code 1. Other delivery errors and expired alerts still fail immediately.
+
 Configuration precedence is `--config`, then `PATCH_SENTINEL_CONFIG`, then environment mode when `DISCORD_WEBHOOK_URL` is present, then `config.yaml`. File and environment settings are not merged.
 
 Unknown configuration keys are rejected with their names, so spelling mistakes cannot silently disable settings. Configuration is validated before downloads: at least one product pattern, a finite score from 0 to 10 when provided, `true`/`false` booleans, a valid IANA timezone and an HTTPS Discord webhook URL. Test mode permits an absent webhook. An empty environment timezone defaults to UTC. Missing timezone data may require installing your platform's timezone database.
@@ -95,8 +97,8 @@ Logs include a final count of downloads, missing and retired slots, invalid reco
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Completed without errors or pending deliveries; unpublished trailing 404s are normal. |
-| `1` | Incomplete run, invalid upstream records, pending delivery, expired alerts, or an execution failure. Completed work remains saved. |
+| `0` | Completed without errors. Temporary delivery backlogs and unpublished trailing 404s are normal. |
+| `1` | Incomplete run, invalid upstream records, stalled delivery backlog, expired alerts, or an execution failure. Completed work remains saved. |
 | `2` | Invalid configuration or command-line arguments. |
 
 ## Development
