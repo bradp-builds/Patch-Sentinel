@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_DB_PATH = "local_db.sqlite"
@@ -614,6 +614,46 @@ def delay_seconds(value: object) -> float | None:
     return delay if math.isfinite(delay) and 0 <= delay <= timedelta.max.total_seconds() else None
 
 
+def remaining_capacity(raw: object) -> int | None:
+    return int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,18}", raw) else None
+
+
+def rate_limit_delay(exc: urllib.error.HTTPError, cve_id: str) -> float | None:
+    """Log only parsed numbers and fixed status labels. Retry-After takes precedence."""
+    raw_header = exc.headers.get("Retry-After")
+    raw_remaining = exc.headers.get("X-RateLimit-Remaining")
+    raw_reset = exc.headers.get("X-RateLimit-Reset-After")
+    header = delay_seconds(raw_header)
+    body_delay = None
+    body_status = "invalid"
+    try:
+        body = json.loads(exc.read(16 * 1024))
+        if isinstance(body, dict):
+            if "retry_after" not in body:
+                body_status = "missing"
+            body_delay = delay_seconds(body.get("retry_after"))
+    except (ValueError, RecursionError, OSError, http.client.HTTPException):
+        pass
+
+    def field_value(raw: object, parsed: float | None) -> str:
+        if parsed is None:
+            return "missing" if raw is None else "invalid"
+        return str(parsed)
+
+    delay = header if header is not None else body_delay
+    logger.info(
+        "Discord rate limit | %s | Retry-After=%s json_retry_after=%s "
+        "X-RateLimit-Remaining=%s X-RateLimit-Reset-After=%s server_wait=%s",
+        cve_id,
+        field_value(raw_header, header),
+        body_delay if body_delay is not None else body_status,
+        field_value(raw_remaining, remaining_capacity(raw_remaining)),
+        field_value(raw_reset, delay_seconds(raw_reset)),
+        f"{delay}s" if delay is not None else "unknown",
+    )
+    return delay
+
+
 def send_notification(config: Config, cve: Cve, product: str) -> DeliveryResult:
     if config.test_mode:
         logger.info("TEST ALERT | %s | %s | %s", cve.cve_id, product, cve.severity)
@@ -642,30 +682,16 @@ def send_notification(config: Config, cve: Cve, product: str) -> DeliveryResult:
     )
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            raw = response.headers.get("X-RateLimit-Remaining")
-            remaining = (
-                int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,18}", raw) else None
-            )
+            remaining = remaining_capacity(response.headers.get("X-RateLimit-Remaining"))
             reset = delay_seconds(response.headers.get("X-RateLimit-Reset-After"))
     except urllib.error.HTTPError as exc:
-        delay = None
         try:
             if exc.code == 429:
-                delay = delay_seconds(exc.headers.get("Retry-After"))
-                if delay is None:
-                    try:
-                        body = json.loads(exc.read(16 * 1024))
-                        delay = (
-                            delay_seconds(body.get("retry_after"))
-                            if isinstance(body, dict)
-                            else None
-                        )
-                    except (ValueError, OSError, http.client.HTTPException):
-                        pass
+                return DeliveryResult(
+                    False, retry_after=rate_limit_delay(exc, cve.cve_id), rate_limited=True
+                )
         finally:
             exc.close()
-        if exc.code == 429:
-            return DeliveryResult(False, retry_after=delay, rate_limited=True)
         logger.warning("Delivery failed | %s | HTTP %s", cve.cve_id, exc.code)
         return DeliveryResult(False, exc.code in {401, 403, 404} or exc.code >= 500)
     except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
@@ -734,18 +760,54 @@ def wait_for_cooldown(
     started: float,
     expires: datetime,
     next_send: datetime,
-) -> bool:
+    cve_id: str,
+    retry: int,
+) -> Literal["ready", "budget", "lifetime"]:
     """Wait only if the cooldown fits both the delivery budget and alert lifetime."""
+    first_check = True
     while True:
         current = current_time()
         not_before = db.delivery_not_before()
         wait = max(0.0, (max(next_send, not_before or current) - current).total_seconds())
-        remaining = DELIVERY_BUDGET_SECONDS - (time.monotonic() - started)
-        if wait >= (expires - current).total_seconds() or wait + HTTP_TIMEOUT_SECONDS > remaining:
-            return False
+        elapsed = time.monotonic() - started
+        remaining = DELIVERY_BUDGET_SECONDS - elapsed
+        lifetime = (expires - current).total_seconds()
+        over_budget = wait + HTTP_TIMEOUT_SECONDS > remaining
+        if first_check and (
+            retry or over_budget or wait >= lifetime or (not_before and not_before > current)
+        ):
+            logger.info(
+                "Discord timing | %s | effective_wait=%.3fs persisted_until=%s "
+                "elapsed=%.3fs remaining=%.3fs reserved=%ds lifetime=%.3fs",
+                cve_id,
+                wait,
+                not_before.isoformat() if not_before and not_before > current else "none",
+                elapsed,
+                remaining,
+                HTTP_TIMEOUT_SECONDS,
+                lifetime,
+            )
+        first_check = False
+        if over_budget:
+            logger.warning(
+                "Discord batch deferred | %s | reason=insufficient_budget "
+                "required=%.3fs available=%.3fs",
+                cve_id,
+                wait + HTTP_TIMEOUT_SECONDS,
+                remaining,
+            )
+            return "budget"
+        if wait >= lifetime:
+            logger.warning(
+                "Discord alert deferred | %s | reason=delivery_deadline wait=%.3fs lifetime=%.3fs",
+                cve_id,
+                wait,
+                lifetime,
+            )
+            return "lifetime"
         if not wait:
-            return True
-        logger.info("Discord cooldown | waiting %.2f seconds", wait)
+            return "ready"
+        logger.info("Discord cooldown | waiting %.2f seconds", min(wait, 60.0))
         time.sleep(min(wait, 60.0))
 
 
@@ -786,7 +848,9 @@ def deliver_pending(config: Config, db: Database, now: datetime, summary: RunSum
 
     next_send = now
     stop_batch = False
+    budget_exhausted = False
     for index, (cve, product, expires) in enumerate(eligible):
+        retry = 0
         while True:
             current = current_time()
             if current >= expires:
@@ -794,10 +858,18 @@ def deliver_pending(config: Config, db: Database, now: datetime, summary: RunSum
                 logger.warning("Delivery expired | %s", cve.cve_id)
                 db.remove_pending(cve.cve_id)
                 break
-            if not wait_for_cooldown(db, current_time, started, expires, next_send):
+            if budget_exhausted:
+                break  # Still check subsequent alerts for expiry.
+            decision = wait_for_cooldown(
+                db, current_time, started, expires, next_send, cve.cve_id, retry
+            )
+            if decision != "ready":
+                budget_exhausted = decision == "budget"
                 if current_time() >= expires:
                     continue  # Let the expiry branch above record and remove the alert.
                 break
+            if retry:
+                logger.info("Discord retry | %s | attempt=%d", cve.cve_id, retry)
             result = send_notification(config, cve, product)
             if result.retry_after is not None:
                 db.defer_delivery(
@@ -806,14 +878,27 @@ def deliver_pending(config: Config, db: Database, now: datetime, summary: RunSum
             if result.rate_limited:
                 summary.rate_limits += 1
                 if summary.rate_limits > len(RATE_LIMIT_WAITS):
-                    logger.warning("Discord rate limit retry limit reached, deferring batch")
+                    elapsed = time.monotonic() - started
+                    deadline = db.delivery_not_before()
+                    logger.warning(
+                        "Discord 429 | %s | batch deferred reason=retry_limit discord_429s=%d "
+                        "persisted_until=%s elapsed=%.3fs remaining=%.3fs reserved=%ds",
+                        cve.cve_id,
+                        summary.rate_limits,
+                        deadline.isoformat() if deadline and deadline > current_time() else "none",
+                        elapsed,
+                        DELIVERY_BUDGET_SECONDS - elapsed,
+                        HTTP_TIMEOUT_SECONDS,
+                    )
                     stop_batch = True
                     break
-                wait = RATE_LIMIT_WAITS[summary.rate_limits - 1]
+                retry = summary.rate_limits
+                wait = RATE_LIMIT_WAITS[retry - 1]
                 next_send = current_time() + timedelta(seconds=wait)
                 logger.warning(
-                    "Discord 429 | retry=%d minimum_wait=%ds interval=%.2fs",
-                    summary.rate_limits,
+                    "Discord 429 | %s | retry=%d minimum_wait=%ds interval=%.2fs",
+                    cve.cve_id,
+                    retry,
                     wait,
                     BASE_INTERVAL * 2**summary.rate_limits,
                 )

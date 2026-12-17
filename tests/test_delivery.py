@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import sqlite3
 import tempfile
 import unittest
@@ -25,7 +26,10 @@ class RateLimitTests(unittest.TestCase):
         stack = self.enterContext(ExitStack())
         stack.enter_context(patch.object(app.time, "monotonic", side_effect=lambda: self.elapsed))
         stack.enter_context(patch.object(app.time, "sleep", side_effect=self.sleep))
-        stack.enter_context(patch.object(app, "logger"))
+        self.log = io.StringIO()
+        logger = logging.Logger("test_delivery", level=logging.INFO)
+        logger.addHandler(logging.StreamHandler(self.log))
+        stack.enter_context(patch.object(app, "logger", logger))
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
@@ -65,6 +69,11 @@ class RateLimitTests(unittest.TestCase):
         )
         self.assertEqual(send.call_count, 2)
         self.assertAlmostEqual(sum(self.sleeps), 3)
+        output = self.log.getvalue()
+        self.assertIn("retry=1 minimum_wait=3s interval=1.00s", output)
+        self.assertIn("effective_wait=3.000s", output)
+        self.assertIn("Discord cooldown | waiting 3.00 seconds", output)
+        self.assertIn(f"Discord retry | {CVE} | attempt=1", output)
         self.assertEqual(summary.sent, 1)
         self.assertEqual(summary.exit_code, 0)
         self.assertTrue(self.db.has_notified(CVE))
@@ -106,6 +115,8 @@ class RateLimitTests(unittest.TestCase):
         self.assertEqual(summary.exit_code, 0)
         self.assertEqual(summary.rate_limits, 4)
         self.assertEqual(self.sleeps, [3, 6, 12])
+        self.assertIn("reason=retry_limit discord_429s=4", self.log.getvalue())
+        self.assertEqual(self.log.getvalue().count("Discord retry |"), 3)
 
     def test_pacing_recalculates_across_windows_and_finishes_without_delay(self):
         for i in range(7):
@@ -257,6 +268,63 @@ class RateLimitTests(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(self.sleeps, [])
         self.assertEqual(summary.pending, 1)
+
+    def test_short_run_defers_batch_once_when_server_wait_exceeds_budget(self):
+        for i in range(63):
+            key = f"CVE-2026-{153000 + i}"
+            self.db.queue(key, record(cve_id=key), NOW)
+
+        def responses():
+            for _ in range(43):
+                yield app.DeliveryResult(True)
+            self.elapsed = 25
+            yield app.DeliveryResult(False, retry_after=300, rate_limited=True)
+
+        summary, send = self.deliver(responses())
+        self.assertEqual((summary.sent, summary.pending, summary.exit_code), (43, 20, 0))
+        self.assertEqual(send.call_count, 44)
+        self.assertEqual(self.sleeps, [])
+        output = self.log.getvalue()
+        self.assertIn("CVE-2026-153043 | retry=1", output)
+        self.assertIn("effective_wait=300.050s", output)
+        self.assertIn("elapsed=25.000s remaining=275.000s reserved=30s", output)
+        self.assertIn("required=330.050s available=275.000s", output)
+        self.assertEqual(output.count("reason=insufficient_budget"), 1)
+        self.assertNotIn("Discord retry |", output)
+
+    def test_persisted_wait_can_outlast_one_alert_without_blocking_another(self):
+        self.db.queue(CVE, record(), NOW - app.DELIVERY_TTL + timedelta(seconds=2))
+        self.db.queue(OTHER_CVE, record(cve_id=OTHER_CVE), NOW)
+        until = NOW + timedelta(seconds=5)
+        self.db.defer_delivery(until)
+        summary, send = self.deliver([app.DeliveryResult(True)])
+        self.assertEqual((summary.pending, summary.sent), (1, 1))
+        self.assertEqual(send.call_args.args[1].cve_id, OTHER_CVE)
+        self.assertIn(f"persisted_until={until.isoformat()}", self.log.getvalue())
+        self.assertIn(f"{CVE} | reason=delivery_deadline", self.log.getvalue())
+
+    def test_rate_limit_logs_only_safe_values_and_keeps_header_precedence(self):
+        config = replace(CONFIG, test_mode=False, webhook_url=WEBHOOK)
+        headers = {
+            "Retry-After": "1.25",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset-After": "4.5",
+        }
+        body = json.dumps({"retry_after": 3, "message": "private message"}).encode()
+        for fields in (headers, {"Retry-After": WEBHOOK}, {}):
+            error = urllib.error.HTTPError(WEBHOOK, 429, "limited", fields, io.BytesIO(body))
+            with patch.object(app.urllib.request, "urlopen", side_effect=error):
+                result = app.send_notification(config, app.parse_cve(CVE, record()), "Linux")
+                self.assertEqual(result.retry_after, 1.25 if fields == headers else 3)
+        output = self.log.getvalue()
+        self.assertIn("Retry-After=1.25 json_retry_after=3.0", output)
+        self.assertIn(
+            "X-RateLimit-Remaining=0 X-RateLimit-Reset-After=4.5 server_wait=1.25s", output
+        )
+        self.assertIn("Retry-After=invalid", output)
+        self.assertIn("Retry-After=missing", output)
+        self.assertNotIn(WEBHOOK, output)
+        self.assertNotIn("private message", output)
 
     def test_rate_limit_header_and_body_parsing(self):
         config = replace(CONFIG, test_mode=False, webhook_url=WEBHOOK)
